@@ -1,0 +1,91 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function theMatch(code) { return get(/databases/$(db)/documents/matches/$(code)).data; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function okName(n) { return n is string && n.size() >= 1 && n.size() <= 16; }
+
+    match /profiles/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'codes']);
+    }
+
+    // who holds a name
+    match /names/{key} {
+      allow get: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid
+        && okName(request.resource.data.name) && key.size() <= 16;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid && okName(request.resource.data.name);
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // one doc per pair of players: asked (ok false) or friends (ok true)
+    match /friends/{pair} {
+      allow read, delete: if signedIn() && request.auth.uid in resource.data.users;
+      allow create: if signedIn() && request.auth.uid in request.resource.data.users
+        && request.resource.data.users.size() == 2
+        && pair == request.resource.data.users[0] + '_' + request.resource.data.users[1]
+        && request.resource.data.from == request.auth.uid && request.resource.data.ok == false;
+      // only the one who was asked can say yes
+      allow update: if signedIn() && request.auth.uid in resource.data.users
+        && (changed().hasOnly(['names'])
+          || (changed().hasOnly(['ok']) && resource.data.from != request.auth.uid));
+    }
+
+    match /matches/{code} {
+      // open = everyone invited, in = everyone who said yes
+      function was(f) { return resource.data.get(f, []).toSet(); }
+      function now(f) { return request.resource.data.get(f, []).toSet(); }
+      function onlyMe(f) {
+        return now(f).difference(was(f)).hasOnly([request.auth.uid])
+          && was(f).difference(now(f)).hasOnly([request.auth.uid]);
+      }
+      function onlyMyName() {
+        return request.resource.data.get('names', {}).diff(resource.data.get('names', {}))
+          .affectedKeys().hasOnly([request.auth.uid]);
+      }
+      allow get: if signedIn();
+      allow list: if signedIn() && request.auth.uid in resource.data.open;
+      allow create: if signedIn() && code.matches('^[A-Z0-9]{5,12}$')
+        && request.resource.data.host == request.auth.uid
+        && request.resource.data.started == false;
+      // only the host, only before the start
+      allow update: if signedIn() && resource.data.host == request.auth.uid
+        && resource.data.started == false
+        && changed().hasOnly(['bots', 'started', 'seats', 'open', 'in', 'names', 'auto']);
+      // join, decline or leave: only your own place
+      allow update: if signedIn() && resource.data.started == false
+        && changed().hasOnly(['open', 'in', 'names']) && onlyMe('open') && onlyMe('in') && onlyMyName();
+      // take a game off your list
+      allow update: if signedIn() && changed().hasOnly(['open']) && onlyMe('open');
+      // every invite answered: anyone who is in can start it
+      allow update: if signedIn() && resource.data.started == false && resource.data.get('auto', false) == true
+        && request.auth.uid in resource.data.in && resource.data.in.hasAll(resource.data.open)
+        && changed().hasOnly(['started', 'seats']);
+      allow delete: if signedIn() && resource.data.host == request.auth.uid && resource.data.started == false;
+
+      match /players/{uid} {
+        allow read: if signedIn();
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && theMatch(code).started == false && okName(request.resource.data.name)
+          && request.resource.data.keys().hasOnly(['name', 'joined', 'sent']);
+        allow update: if signedIn() && request.auth.uid == uid
+          && changed().hasOnly(['name', 'sent']) && okName(request.resource.data.name);
+      }
+
+      match /turns/{t}/orders/{uid} {
+        // nobody sees a turn's orders before sending their own
+        allow read: if signedIn()
+          && exists(/databases/$(db)/documents/matches/$(code)/turns/$(t)/orders/$(request.auth.uid));
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && t.matches('^[1-9][0-9]?$') && theMatch(code).started == true
+          && exists(/databases/$(db)/documents/matches/$(code)/players/$(uid))
+          && request.resource.data.keys().hasOnly(['raw', 'at'])
+          && request.resource.data.raw is string && request.resource.data.raw.size() < 20000;
+      }
+    }
+  }
+}
