@@ -59,6 +59,14 @@ theme_override_colors/font_color = Color(0.737, 0.424, 0.145, 1)
 autowrap_mode = 3
 text = "Technical architecture & gameplay mechanics."
 
+[node name="Ravenfield" parent="Scroll/Row/Column" instance=ExtResource("3")]
+layout_mode = 2
+image_texture = ExtResource("4")
+title_text = "Ravenfield"
+description = "Command clans in the Scottish Highlands. Turn-based battles, solo or with friends."
+link_text = "Play"
+external_url = "ravenfield/"
+
 [node name="Cozy" parent="Scroll/Row/Column" instance=ExtResource("3")]
 layout_mode = 2
 image_texture = ExtResource("4")
