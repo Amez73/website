@@ -1,5 +1,6 @@
 name: Ravenfield rules check
 on:
+  workflow_dispatch:
   push:
     branches: [ravenfield-tests]
 permissions:
@@ -16,3 +17,6 @@ jobs:
         with: { node-version: 22 }
       - run: npm install
       - run: npx -y firebase-tools@latest emulators:exec --project demo-raven --only auth,firestore "node rules.test.js"
+      - run: node publish-rules.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}

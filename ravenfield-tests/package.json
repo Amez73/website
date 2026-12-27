@@ -1,1 +1,1 @@
-{"private":true,"type":"module","dependencies":{"firebase":"^12"}}
+{"private":true,"type":"module","dependencies":{"firebase":"^12","firebase-admin":"^13"}}
