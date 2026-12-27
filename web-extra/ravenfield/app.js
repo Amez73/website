@@ -4701,12 +4701,11 @@ $('#home').addEventListener('click', e => {
   if (t.dataset.opp) { oppCount = +t.dataset.opp; store.set('rf_opp', oppCount); $('#oppSeg').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.opp === oppCount))); }
   else if (t.id === 'soloBtn') pickGlen(arch => pickFoe(level => { const g = newSolo(oppCount, arch, level); G = g; saveSolo(); startGame(g); }));
   else if (t.id === 'contBtn') { const s = store.get('rf4_solo', null); if (s) startGame(Object.assign({ kind: 'solo', me: 0 }, s)); }
-  else if (t.id === 'createBtn') pickGlen(arch => pickFoe(level => createMatch(arch, level)));
   else if (t.id === 'installBtn') installApp();
-  else if (t.id === 'joinBtn') joinMatch(($('#codeIn').value || '').trim().toUpperCase());
   else if (t.dataset.open) openMatch(t.dataset.open);
+  else homeOnline(t);
 });
-$('#home').addEventListener('keydown', e => { if (e.target.id === 'codeIn' && e.key === 'Enter') joinMatch(e.target.value.trim().toUpperCase()); });
+$('#home').addEventListener('keydown', e => { if (e.target.id === 'nameIn' && e.key === 'Enter') $('#nameBtn').click(); });
 let demo = null;
 function startDemo() {
   const n = 4, seed = (Math.random() * 1e9) | 0;
@@ -4735,35 +4734,160 @@ function loadNet() {
   return netP || (netP = new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'net.js'; s.onload = () => ok(window.RFNet); s.onerror = () => { netP = null; s.remove(); no(new Error('net')); }; document.head.appendChild(s); }));
 }
 async function goOnline() { if (online.uid) return; online.net = await loadNet(); online.uid = await online.net.signIn(); store.set('rf5_on', 1); }
-const myName = () => store.get('rf5_name', '');
+const myName = () => store.get('rf5_name', ''), nameKey = n => n.trim().toLowerCase().replace(/\s+/g, ' ');
+const NAME_OK = /^[\p{L}\p{N}][\p{L}\p{N} '_-]{0,15}$/u, ID_OK = /^[A-Z0-9]{5,12}$/;
+const why = e => e && e.code ? ` (${String(e.code).replace('firestore/', '')})` : '';
+const social = { on: false, games: null, friends: [], older: [], join: '', add: '', err: '' };
+// ---- battle names
+const FIELD_ADJ = 'Ashen Barren Bitter Black Bleak Blighted Bloody Boggy Bracken Broken Burning Craggy Crimson Cruel Cursed Defiant Desolate Doomed Drowned Fallen Fearless Fierce Forsaken Frozen Ghostly Grim Haunted Heathered Hollow Howling Iron Lonely Merciless Misty Mossy Peaty Raging Relentless Restless Rugged Ruthless Savage Scarred Shattered Silent Stony Stormy Sundered Thundering Unyielding Vengeful Weeping Wild Windswept Wintry'.split(' ');
+const FIELD_PLACE = 'Bealach Ben Bog Brae Broch Burn Cairn Corrie Crag Firth Ford Glen Heath Knoll Loch Moor Pass Pinewood Ridge Skerry Strath Tor'.split(' ');
+const FIELD_THE = 'Banner Battlements Braes Claymore Feud Glens Highlands Isles Lochs Lowlands Marches Moors Muster Raid Reckoning Schiltron Shieldwall Siege Targe Vanguard Warband Warhorn'.split(' ');
+function battleName(seed, taken) {
+  const r = E.rng((seed | 0) ^ 0x2f6e2b1);
+  for (let k = 0; ; k++) {
+    const i = r() % (FIELD_PLACE.length + FIELD_THE.length), a = FIELD_ADJ[r() % FIELD_ADJ.length];
+    const n = i < FIELD_PLACE.length ? (r() % 4 === 0 ? 'The ' : '') + a + ' ' + FIELD_PLACE[i] : 'The ' + a + ' ' + FIELD_THE[i - FIELD_PLACE.length];
+    if (k > 40 || !taken || !taken.includes(n)) return n;
+  }
+}
+const gameName = md => (md && md.name) || battleName(Number(md && md.seed) | 0);
 function initOnline() {
-  renderOnline();
-  const m = (new URLSearchParams(location.search).get('m') || '').toUpperCase();
-  if (/^[A-Z0-9]{5}$/.test(m)) { if (!window.RF_OLDENG) history.replaceState(null, '', location.pathname); if (myName()) joinMatch(m); else { const c = $('#codeIn'), n = $('#nameIn'); if (c) c.value = m; if (n) n.focus(); } }
+  const q = new URLSearchParams(location.search), m = (q.get('m') || '').toUpperCase();
+  if (ID_OK.test(m)) social.join = m; if (q.get('f')) social.add = q.get('f').slice(0, 16);
+  if ((social.join || social.add) && !window.RF_OLDENG) history.replaceState(null, '', location.pathname);
+  renderOnline(); if (myName()) startSocial();
 }
-// which matches are mine: kept on this device and in my profile
-async function myCodes() {
-  let codes = store.get('rf5_codes', []);
-  if (!codes.length && store.get('rf5_on', 0)) { try { await goOnline(); const p = await online.net.profile(online.uid); codes = (p && Array.isArray(p.codes) ? p.codes : []).slice(-12); store.set('rf5_codes', codes); } catch (e) {} }
-  return codes.filter(x => typeof x === 'string').slice(-12);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && mode === 'home') { if (myName() && !social.on) startSocial(); else renderOnline(); } });
+// sign in, hold the name, then keep games and friends live for as long as the page is open
+let socialP = null;
+function startSocial() { return socialP || (socialP = startSocial0().finally(() => { socialP = null; })); }
+async function startSocial0() {
+  if (social.on) return true;
+  social.err = '';
+  try {
+    const name = myName(), key = nameKey(name);
+    await goOnline();
+    if (store.get('rf5_held', '') !== key) {
+      if (!(await online.net.claimName(online.uid, name, key, store.get('rf5_held', '')))) { social.err = 'That name is taken.'; renderOnline(); return false; }
+      store.set('rf5_held', key);
+    }
+  } catch (e) { social.err = 'Could not connect.' + why(e); renderOnline(); return false; }
+  social.on = true;
+  const lost = e => { social.on = false; social.err = 'Connection lost.' + why(e); renderOnline(); };
+  online.net.watchGames(online.uid, (gs, cached) => { if (cached && !gs.length) return; social.games = gs; gs.forEach(g => maybeStart(g.id, g)); renderOnline(); }, lost);
+  online.net.watchFriends(online.uid, fs => { social.friends = fs; renderOnline(); renderFriendList(); }, lost);
+  // games from before invites, known only to this device
+  Promise.all(store.get('rf5_codes', []).slice(-12).map(c => online.net.match(c).then(m => m && !m.open ? Object.assign({ id: c }, m) : null).catch(() => null))).then(l => { social.older = l.filter(Boolean); renderOnline(); });
+  if (social.add) { const f = social.add; social.add = ''; addFriend(f).then(m => toast(m)); }
+  if (social.join) { const j = social.join; social.join = ''; joinMatch(j); }
+  return true;
 }
-function rememberCode(code) { const c = store.get('rf5_codes', []).filter(x => x !== code); c.push(code); store.set('rf5_codes', c.slice(-12)); online.net.remember(online.uid, code).catch(() => {}); }
-async function renderOnline() {
-  const el = $('#onlineBody'); if (!el) return;
-  const typed = $('#codeIn') ? $('#codeIn').value : '';
-  el.innerHTML = `<div class="row"><input class="code" id="nameIn" maxlength="16" placeholder="Your name" autocomplete="nickname" aria-label="Your name" style="text-transform:none;letter-spacing:0" value="${esc(myName())}"></div><div class="row"><button class="plaque" id="createBtn">Create game</button></div><div class="row"><input class="code" id="codeIn" maxlength="5" placeholder="CODE" autocomplete="off" aria-label="Battle code" value="${esc(typed)}"><button class="plaque alt" id="joinBtn" style="flex:none">Join</button></div><p class="err" id="onlineErr"></p>${canInstall() ? '<div class="row"><button class="plaque alt" id="installBtn">Add to home screen</button></div>' : ''}<div class="list" id="myList"></div>`;
-  const codes = (await myCodes()).reverse(), list = $('#myList');
-  if (mode !== 'home' || !list || !codes.length) return;
-  list.innerHTML = codes.map(c => `<div class="mrow" data-code="${esc(c)}"><div class="grow"><b>${esc(c)}</b><small>Loading…</small></div><button class="plaque alt" data-open="${esc(c)}">Open</button></div>`).join('');
-  try { await goOnline(); } catch (e) { list.querySelectorAll('small').forEach(s => { s.textContent = 'Offline'; }); return; }
-  for (const c of codes) matchStatus(c).then(s => { const row = list.querySelector(`[data-code="${c}"] small`); if (row) row.textContent = s.text; if (s.go) { const b = list.querySelector(`[data-code="${c}"] button`); if (b) b.classList.remove('alt'); } });
+async function saveMyName(raw) {
+  const name = raw.trim().replace(/\s+/g, ' '), key = nameKey(name), old = store.get('rf5_held', '');
+  if (!NAME_OK.test(name)) return name ? 'Use letters and numbers, up to 16.' : 'Enter your name.';
+  try {
+    await goOnline(); if (!(await online.net.claimName(online.uid, name, key, old))) return 'That name is taken.';
+    store.set('rf5_name', name); store.set('rf5_held', key); social.err = '';
+    social.friends.forEach(f => online.net.renameFriend(f.id, online.uid, name).catch(() => {}));
+    return '';
+  } catch (e) { return 'Could not save.' + why(e); }
+}
+const isIn = g => !g.in || g.in.includes(online.uid);
+const answered = g => (g.in || []).filter(u => (g.open || []).includes(u)).length;
+function renderOnline() {
+  const el = $('#onlineBody'); if (!el || mode !== 'home') return;
+  if (!myName() || social.err === 'That name is taken.') {
+    if ($('#nameIn') && document.activeElement === $('#nameIn')) { onlineErr(social.err); return; }
+    el.innerHTML = `<div class="row"><input class="code" id="nameIn" maxlength="16" placeholder="Your name" autocomplete="nickname" aria-label="Your name" style="text-transform:none;letter-spacing:0" value="${esc(myName())}"><button class="plaque" id="nameBtn" style="flex:none">Go</button></div><p class="err" id="onlineErr">${esc(social.err)}</p>`;
+    return;
+  }
+  const asks = social.friends.filter(f => !f.ok && f.from !== online.uid).length;
+  const games = (social.games || []).concat(social.older).sort((a, b) => (isIn(a) - isIn(b)) || (b.created || 0) - (a.created || 0));
+  el.innerHTML = `<div class="list" id="myList">${games.map(g => {
+    const id = esc(g.id), host = g.names && g.names[g.host];
+    if (!isIn(g)) return `<div class="mrow" data-code="${id}"><div class="grow"><b>${esc(gameName(g))}</b><small>${esc(host || 'A friend')} invites you</small></div><button class="plaque" data-join="${id}">Join</button><button class="plaque alt x" data-leave="${id}" aria-label="Decline">✕</button></div>`;
+    return `<div class="mrow" data-code="${id}"><div class="grow"><b>${esc(gameName(g))}</b><small>${g.started ? 'Loading…' : g.open ? `Waiting for players · ${answered(g)}/${g.open.length}` : 'In lobby'}</small></div><button class="plaque alt" data-open="${id}">Open</button></div>`;
+  }).join('')}</div><div class="row"><button class="plaque" id="createBtn">New game</button><button class="plaque alt" id="friendsBtn">Friends${asks ? ' <span class="og idle">!</span>' : ''}</button></div><p class="err" id="onlineErr">${esc(social.err)}</p>${canInstall() ? '<div class="row"><button class="plaque alt" id="installBtn">Add to home screen</button></div>' : ''}`;
+  if (online.uid) games.filter(g => g.started).forEach(g => matchStatus(g.id, g).then(s => {
+    const row = el.querySelector(`[data-code="${g.id}"]`); if (!row) return;
+    row.querySelector('small').textContent = s.text; const b = row.querySelector('button'); if (s.go) b.classList.remove('alt');
+    if (s.over && !row.querySelector('.x')) row.insertAdjacentHTML('beforeend', `<button class="plaque alt x" data-leave="${esc(g.id)}" aria-label="Remove">✕</button>`);
+  }));
+}
+// ---- friends
+const friendOf = f => { const u = f.users.find(x => x !== online.uid); return { uid: u, name: (f.names && f.names[u]) || 'Commander' }; };
+const myFriends = () => social.friends.filter(f => f.ok).map(friendOf).sort((a, b) => a.name.localeCompare(b.name));
+async function addFriend(raw) {
+  const key = nameKey(raw); if (!key) return 'Enter a name.'; if (key === nameKey(myName())) return "That's you.";
+  try {
+    const p = NAME_OK.test(raw.trim()) ? await online.net.findName(key) : null; if (!p) return 'Nobody by that name.';
+    const f = social.friends.find(x => x.users.includes(p.uid));
+    if (f && f.ok) return `${p.name} is already a friend.`;
+    if (f && f.from !== online.uid) { await online.net.okFriend(f.id); return `${p.name} is now a friend.`; }
+    if (!f) await online.net.askFriend(online.uid, myName(), p.uid, p.name);
+    return `Asked ${p.name}.`;
+  } catch (e) { return 'Could not add.' + why(e); }
+}
+function renderFriendList() {
+  const el = $('#frList'); if (!el) return;
+  const asks = social.friends.filter(f => !f.ok && f.from !== online.uid), sent = social.friends.filter(f => !f.ok && f.from === online.uid), ok = social.friends.filter(f => f.ok);
+  const row = (f, small, btns) => `<div class="mrow"><div class="grow"><b>${esc(friendOf(f).name)}</b>${small ? `<small>${small}</small>` : ''}</div>${btns}</div>`;
+  const x = (f, l) => `<button class="plaque alt x" data-fdrop="${esc(f.id)}" aria-label="${l}">✕</button>`;
+  el.innerHTML = asks.map(f => row(f, 'Wants to be friends', `<button class="plaque" data-fok="${esc(f.id)}">Accept</button>${x(f, 'Decline')}`)).join('') + ok.map(f => row(f, '', x(f, 'Remove'))).join('') + sent.map(f => row(f, 'Asked', x(f, 'Cancel'))).join('');
+}
+function showFriends() {
+  dialog(`<h2>Friends</h2><div class="row"><input class="code" id="frIn" maxlength="16" placeholder="Friend's name" autocomplete="off" aria-label="Friend's name" style="text-transform:none;letter-spacing:0"><button class="plaque" id="frAdd" style="flex:none">Add</button></div><p class="note" id="frMsg"></p><div class="list" id="frList"></div>
+    <h3>Your name</h3><div class="row"><input class="code" id="meIn" maxlength="16" autocomplete="nickname" aria-label="Your name" style="text-transform:none;letter-spacing:0" value="${esc(myName())}"><button class="plaque alt" id="meSave" style="flex:none">Save</button></div><p class="note" id="meMsg"></p>
+    <div class="row"><button class="plaque alt" id="frLink">Share my link</button><button class="plaque" data-dlg="ok">Close</button></div>`);
+  renderFriendList();
+}
+// ---- choosing who to bring: friends to tick and a bot count. taken = seats already used
+let picks = null;
+function pickCrew(title, taken, skip, withBots, cb) {
+  picks = { on: new Set(), bots: 0, room: 6 - taken };
+  const fs = myFriends().filter(f => !skip.includes(f.uid));
+  dialog(`<h2>${title}</h2><div class="list">${fs.map(f => `<button class="mrow pick" data-pick="${esc(f.uid)}" aria-pressed="false"><b class="grow">${esc(f.name)}</b><i class="tick"></i></button>`).join('') || '<p class="note">No friends to invite yet.</p>'}</div>${withBots ? '<div class="setr"><span>Bots</span><div class="row"><button class="plaque alt x" data-bots="-1" aria-label="Fewer bots">−</button><b id="botN">0</b><button class="plaque alt x" data-bots="1" aria-label="More bots">+</button></div></div>' : ''}<div class="row">${fs.length ? '' : '<button class="plaque alt" id="crewFriends">Add friends</button>'}<button class="plaque" data-dlg="next">${withBots ? 'Next' : 'Invite'}</button></div>`,
+    () => { const names = {}; fs.forEach(f => { if (picks.on.has(f.uid)) names[f.uid] = f.name; }); cb(names, picks.bots); });
+}
+$('#dialog').addEventListener('click', async e => {
+  const t = e.target.closest('button'); if (!t || t.dataset.dlg) return; const d = t.dataset, say = (id, m) => { const el = $(id); if (el) el.textContent = m; };
+  if (d.pick) { if (picks.on.has(d.pick)) picks.on.delete(d.pick); else if (picks.on.size + picks.bots < picks.room) picks.on.add(d.pick); else toast('Six at most.'); t.setAttribute('aria-pressed', String(picks.on.has(d.pick))); }
+  else if (d.bots) { picks.bots = Math.max(0, Math.min(picks.room - picks.on.size, picks.bots + (+d.bots))); say('#botN', picks.bots); }
+  else if (t.id === 'crewFriends') showFriends();
+  else if (t.id === 'frAdd') { t.disabled = true; const m = await addFriend($('#frIn').value); t.disabled = false; say('#frMsg', m); if (/^Asked|now a friend/.test(m) && $('#frIn')) $('#frIn').value = ''; }
+  else if (t.id === 'meSave') { t.disabled = true; const m = await saveMyName($('#meIn').value); t.disabled = false; say('#meMsg', m || 'Saved.'); }
+  else if (t.id === 'frLink') share('?f=' + encodeURIComponent(myName()), 'Ravenfield');
+  else if (d.fok || d.fdrop) { t.disabled = true; try { await (d.fok ? online.net.okFriend(d.fok) : online.net.dropFriend(d.fdrop)); } catch (err) { t.disabled = false; say('#frMsg', 'Could not change that.' + why(err)); } }
+});
+async function homeOnline(t) {
+  const d = t.dataset;
+  if (t.id === 'nameBtn') { t.disabled = true; const m = await saveMyName($('#nameIn').value); if (m) { onlineErr(m); t.disabled = false; return; } t.blur(); renderOnline(); startSocial(); }
+  else if (t.id === 'friendsBtn') { if (await startSocial()) showFriends(); }
+  else if (t.id === 'createBtn') { if (await startSocial()) pickCrew('Invite', 1, [], true, (names, bots) => pickGlen(arch => bots ? pickFoe(level => createMatch(arch, level, names, bots)) : createMatch(arch, undefined, names, 0))); }
+  else if (d.join) joinMatch(d.join);
+  else if (d.leave) { t.disabled = true; leaveGame(d.leave); }
+}
+async function leaveGame(code) {
+  const g = (social.games || []).find(x => x.id === code);
+  store.set('rf5_codes', store.get('rf5_codes', []).filter(x => x !== code)); social.older = social.older.filter(x => x.id !== code);
+  if (!g) { renderOnline(); return; }
+  try { await online.net.leave(code, online.uid, !!g.started); } catch (e) { toast('Could not do that.' + why(e)); renderOnline(); }
+}
+// everyone who was asked has answered: whoever sees it first starts the game
+const starting = new Set();
+function seatPlan(m, yes) {
+  const seats = yes.slice(0, 6).map(uid => ({ uid })); for (let k = 0; k < (m.bots | 0) && seats.length < 6; k++) seats.push({ bot: true });
+  const r = E.rng(Number(m.seed) | 0); for (let i = seats.length - 1; i > 0; i--) { const j = r() % (i + 1); [seats[i], seats[j]] = [seats[j], seats[i]]; }
+  return seats;
+}
+function maybeStart(code, md) {
+  if (!md || md.started || !md.auto || !md.in || md.in.length < 2 || !md.in.includes(online.uid) || !md.open.every(u => md.in.includes(u)) || starting.has(code)) return;
+  starting.add(code); online.net.start(code, false, seatPlan).catch(() => {}).finally(() => starting.delete(code));
 }
 // the state this device last worked out for the match, plus who has sent since: no need to load or replay it
-async function matchStatus(code) {
-  const k = store.get('rf5_st_' + code, null); if (k && k.over) return { text: `Over after ${k.t} turns` };
+async function matchStatus(code, md) {
+  const k = store.get('rf5_st_' + code, null); if (k && k.over) return { text: `Over after ${k.t} turns`, over: true };
   try {
-    const md = await online.net.match(code); if (!md) return { text: 'Gone' };
-    if (!md.started) return { text: 'In lobby' };
     const ps = await online.net.players(code), sent = {}; ps.forEach(p => { sent[p.id] = p.sent | 0; });
     const t = (k ? k.t : 0) + 1, alive = k ? k.alive : (md.seats || []).filter(s => s && s.uid).map(s => s.uid);
     if (alive.every(u => (sent[u] | 0) >= t)) return { text: `Turn ${t} is in`, go: true };
@@ -4805,36 +4929,23 @@ async function syncOrders(g) {
   }
 }
 function onlineErr(msg) { const e = $('#onlineErr'); if (e) e.textContent = msg; else toast(msg); }
-// a name, then a guest account, before anything online
-async function readyOnline() {
-  const el = $('#nameIn'), name = (el ? el.value : myName()).trim().slice(0, 16);
-  if (!name) { onlineErr('Enter your name.'); if (el) el.focus(); return null; }
-  const changed = name !== myName(); store.set('rf5_name', name);
-  await goOnline(); if (changed) online.net.saveName(online.uid, name).catch(() => {});
-  return name;
-}
-async function createMatch(arch, level) {
+async function createMatch(arch, level, names, bots) {
   const btn = $('#createBtn'); if (btn) btn.disabled = true;
   try {
-    const name = await readyOnline(); if (!name) { if (btn) btn.disabled = false; return; }
-    let code = '';
-    for (let k = 0; k < 5; k++) { code = Array.from({ length: 5 }, () => CODE_CHARS[(Math.random() * CODE_CHARS.length) | 0]).join(''); if (!(await online.net.match(code))) break; }
-    await online.net.create(code, { host: online.uid, seed: seedFor(arch), level: level || null, created: Date.now(), started: false, bots: 0, game: 'ravenfield-hex', v: 4, eng: window.RF_ENG });
-    await online.net.join(code, online.uid, name);
-    rememberCode(code); openMatch(code);
-  } catch (e) { onlineErr('Could not create a game. Try again.'); if (btn) btn.disabled = false; }
+    const code = Array.from({ length: 10 }, () => CODE_CHARS[(Math.random() * CODE_CHARS.length) | 0]).join(''), seed = seedFor(arch), me = online.uid, asked = Object.keys(names);
+    await online.net.create(code, { host: me, name: battleName(seed, (social.games || []).map(gameName)), seed, level: level || null, created: Date.now(), started: false, bots, open: [me, ...asked], in: [me], names: Object.assign({ [me]: myName() }, names), auto: asked.length > 0, game: 'ravenfield-hex', v: 5, eng: window.RF_ENG });
+    await online.net.join(code, me, myName());
+    openMatch(code);
+  } catch (e) { onlineErr('Could not create a game.' + why(e)); if (btn) btn.disabled = false; }
 }
 async function joinMatch(code) {
-  if (!/^[A-Z0-9]{5}$/.test(code)) { onlineErr('Codes are 5 letters or digits.'); return; }
   try {
-    const name = await readyOnline(); if (!name) return;
-    const md = await online.net.match(code); if (!md) { onlineErr('No game with that code.'); return; }
+    const md = await online.net.match(code); if (!md) { onlineErr('That game no longer exists.'); return; }
     if (!rightEngine(code, md)) return;
-    const ps = await online.net.players(code);
-    if (md.started && !(Array.isArray(md.seats) && md.seats.some(s => s && s.uid === online.uid))) { onlineErr('That game has already started.'); return; }
-    if (!ps.some(p => p.id === online.uid)) { if (ps.length + (md.bots | 0) >= 6) { onlineErr('That game is full.'); return; } await online.net.join(code, online.uid, name); }
-    rememberCode(code); openMatch(code);
-  } catch (e) { onlineErr('Could not join. Check the code and try again.'); }
+    const r = md.open || !md.started ? await online.net.accept(code, online.uid, myName()) : 'ok';
+    if (r !== 'ok') { onlineErr({ gone: 'That game no longer exists.', started: 'That game has already started.', full: 'That game is full.' }[r]); return; }
+    openMatch(code);
+  } catch (e) { onlineErr('Could not join.' + why(e)); }
 }
 // a match plays on the engine it started on; reload the page with that one if it isn't this one
 function rightEngine(code, md) {
@@ -4851,7 +4962,7 @@ async function openMatch(code) {
   const live = () => online.lobby === Lb;
   const step = async () => {
     if (!Lb.md || !Lb.players.length) return;
-    if (!Lb.md.started) { if (mode !== 'lobby') setMode('lobby'); renderLobby(); return; }
+    if (!Lb.md.started) { maybeStart(code, Lb.md); if (mode !== 'lobby') setMode('lobby'); renderLobby(); return; }
     if (!rightEngine(code, Lb.md)) return;
     const g = buildOnlineGame(code, Lb.md);
     await syncOrders(g); if (!live()) return;
@@ -4876,10 +4987,10 @@ async function openMatch(code) {
   online.unsubs.push(online.net.watchPlayers(code, ps => { Lb.players = ps; ps.forEach(p => { if (p.name) online.names[p.id] = p.name; online.sent[p.id] = Math.max(online.sent[p.id] | 0, p.sent | 0); }); onChange(); }, () => {}));
 }
 const siteUrl = () => window.top === window.self && /^https?:/.test(location.protocol) ? location.origin + location.pathname : null;
-async function invite(code) {
-  const base = siteUrl(), text = base ? base + '?m=' + code : code;
-  try { if (navigator.share && base) { await navigator.share({ title: 'Ravenfield', url: text }); return; } } catch (e) { if (e && e.name === 'AbortError') return; }
-  try { await navigator.clipboard.writeText(text); toast(base ? 'Link copied.' : 'Code copied.'); } catch (e) { toast(text); }
+async function share(q, title) {
+  const url = (siteUrl() || 'https://shareefjoseph.com/ravenfield/') + q;
+  try { if (navigator.share) { await navigator.share({ title, url }); return; } } catch (e) { if (e && e.name === 'AbortError') return; }
+  try { await navigator.clipboard.writeText(url); toast('Link copied.'); } catch (e) { toast(url); }
 }
 // ---- home screen
 let installEv = null;
@@ -4893,32 +5004,35 @@ async function installApp() {
 if (siteUrl() && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 function renderLobby() {
   const Lb = online.lobby, w = $('#lobbyWrap'); if (!Lb) return;
-  const md = Lb.md, isHost = md && md.host === online.uid;
-  const players = Lb.players.slice().sort((a, b) => (a.joined || 0) - (b.joined || 0));
-  const bots = md ? Math.max(0, Math.min(5, md.bots | 0)) : 0, total = players.length + bots;
-  w.innerHTML = `<div><h1 style="font-size:36px">Lobby</h1><p class="note">Friends join with this code.</p></div>
-  <div class="box paper"><div class="big-code">${esc(Lb.code)}</div><div class="row"><button class="plaque alt" id="inviteBtn" style="flex:1">Invite</button></div></div>
+  const md = Lb.md; if (!md) { w.innerHTML = '<div><p class="note">Loading…</p></div><button class="plaque alt" id="lobbyHome">Home</button>'; return; }
+  const isHost = md.host === online.uid, yes = md.in || Lb.players.map(p => p.id), open = md.open || yes, nm = u => (md.names && md.names[u]) || online.names[u] || 'Commander';
+  const bots = Math.max(0, Math.min(5, md.bots | 0)), total = open.length + bots, wait = open.filter(u => !yes.includes(u));
+  const row = (n, tag) => `<div class="mrow"><div class="who grow"><i style="background:#8a7a62"></i>${n}</div>${tag}</div>`;
+  w.innerHTML = `<div><h1 style="font-size:36px">${esc(gameName(md))}</h1><p class="note">${wait.length || yes.length < 2 && !bots ? 'Waiting for players' : isHost ? 'Ready to start' : 'Waiting for the host'}</p></div>
   <div class="box paper"><h2>Players (${total}/6)</h2><div class="list">
-    ${players.map(p => { return `<div class="mrow"><div class="who grow"><i style="background:#8a7a62"></i>${p.id === online.uid ? 'You' : esc(p.name || 'Commander')}</div>${md && p.id === md.host ? '<span class="badge">Host</span>' : ''}</div>`; }).join('')}
-    ${Array.from({ length: bots }, (_, i) => `<div class="mrow"><div class="who grow"><i style="background:#8a7a62"></i>${BOT_NAMES[i]} (bot)</div></div>`).join('')}
+    ${yes.map(u => row(u === online.uid ? 'You' : esc(nm(u)), u === md.host ? '<span class="badge">Host</span>' : '')).join('')}
+    ${wait.map(u => row(esc(nm(u)), '<span class="pill note">Invited</span>')).join('')}
+    ${Array.from({ length: bots }, (_, i) => row(`${BOT_NAMES[i]} (bot)`, '')).join('')}
   </div>
-  ${isHost ? `<div class="row"><button class="plaque alt" id="botMinus" ${bots ? '' : 'disabled'}>Remove bot</button><button class="plaque alt" id="botPlus" ${total < 6 ? '' : 'disabled'}>Add bot</button></div><button class="plaque" id="startBtn" ${total >= 2 ? '' : 'disabled'}>Start</button>` : '<p class="note">Waiting for the host.</p>'}</div>
-  <button class="plaque alt" id="lobbyHome">Home</button>`;
+  <div class="row">${isHost ? `<button class="plaque alt" id="moreBtn" ${total < 6 ? '' : 'disabled'}>Invite friends</button>` : ''}<button class="plaque alt" id="inviteBtn">Share link</button></div>
+  ${isHost ? `<div class="row"><button class="plaque alt" id="botMinus" ${bots ? '' : 'disabled'}>Remove bot</button><button class="plaque alt" id="botPlus" ${total < 6 ? '' : 'disabled'}>Add bot</button></div><button class="plaque" id="startBtn" ${yes.length + bots >= 2 ? '' : 'disabled'}>${wait.length ? 'Start without them' : 'Start'}</button>` : ''}</div>
+  <div class="row"><button class="plaque alt" id="quitBtn">${isHost ? 'Cancel game' : 'Leave game'}</button><button class="plaque alt" id="lobbyHome">Home</button></div>`;
 }
 $('#lobby').addEventListener('click', async e => {
   const t = e.target.closest('button'); if (!t || t.disabled) return;
-  const Lb = online.lobby; if (!Lb) return;
-  if (t.id === 'lobbyHome') goHome();
-  else if (t.id === 'inviteBtn') invite(Lb.code);
-  else if (t.id === 'botPlus' || t.id === 'botMinus') { t.disabled = true; const b = Math.max(0, Math.min(5, (Lb.md.bots | 0) + (t.id === 'botPlus' ? 1 : -1))); try { await online.net.update(Lb.code, { bots: b }); } catch (err) { toast('Could not change bots.'); } }
-  else if (t.id === 'startBtn') {
-    t.disabled = true;
-    try { Lb.players = await online.net.players(Lb.code); } catch (err) { toast('Could not start.'); t.disabled = false; return; }
-    const players = Lb.players.slice().sort((a, b) => (a.joined || 0) - (b.joined || 0)).slice(0, 6), seats = players.map(p => ({ uid: p.id }));
-    for (let k = 0; k < (Lb.md.bots | 0) && seats.length < 6; k++) seats.push({ bot: true });
-    if (seats.length < 2) { toast('Need at least 2 players.'); t.disabled = false; return; }
-    const r = E.rng(Number(Lb.md.seed) | 0); for (let i = seats.length - 1; i > 0; i--) { const j = r() % (i + 1); [seats[i], seats[j]] = [seats[j], seats[i]]; }
-    try { await online.net.update(Lb.code, { started: true, seats }); } catch (err) { toast('Could not start.'); t.disabled = false; }
+  const Lb = online.lobby; if (!Lb) return; const md = Lb.md, N = online.net;
+  const run = async (f, msg) => { t.disabled = true; try { return await f(); } catch (err) { toast(msg + why(err)); t.disabled = false; } };
+  if (t.id === 'lobbyHome') { goHome(); return; } if (!md) return;
+  if (t.id === 'inviteBtn') share('?m=' + Lb.code, gameName(md));
+  else if (t.id === 'moreBtn') pickCrew('Invite', (md.open || md.in || Lb.players).length + (md.bots | 0), md.open || [], false, names => { if (Object.keys(names).length) run(() => N.invite(Lb.code, names), 'Could not invite.'); });
+  else if (t.id === 'botPlus' || t.id === 'botMinus') run(() => N.update(Lb.code, { bots: Math.max(0, Math.min(5, (md.bots | 0) + (t.id === 'botPlus' ? 1 : -1))) }), 'Could not change bots.');
+  else if (t.id === 'startBtn') { const r = await run(() => N.start(Lb.code, true, seatPlan, Lb.players.map(p => p.id)), 'Could not start.'); if (r === 'few') { toast('Need at least 2 players.'); t.disabled = false; } }
+  else if (t.id === 'quitBtn') {
+    const host = md.host === online.uid;
+    dialog(`<h2>${host ? 'Cancel' : 'Leave'} ${esc(gameName(md))}?</h2><div class="row"><button class="plaque alt" data-dlg="no">No</button><button class="plaque" data-dlg="yes">Yes</button></div>`, async k => {
+      if (k !== 'yes') return; online.unsubs.forEach(u => { try { u(); } catch (err) {} }); online.unsubs = [];
+      try { await (host ? N.cancel(Lb.code) : N.leave(Lb.code, online.uid, false)); } catch (err) { toast('Could not do that.' + why(err)); } goHome();
+    });
   }
 });
 
