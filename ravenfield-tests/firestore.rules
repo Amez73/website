@@ -35,6 +35,12 @@ service cloud.firestore {
           || (changed().hasOnly(['ok']) && resource.data.from != request.auth.uid));
     }
 
+    // where to send a player's notifications; a device belongs to whoever used it last
+    match /devices/{token} {
+      allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'at']);
+    }
+
     match /matches/{code} {
       // open = everyone invited, in = everyone who said yes
       function was(f) { return resource.data.get(f, []).toSet(); }
@@ -55,7 +61,7 @@ service cloud.firestore {
       // only the host, only before the start
       allow update: if signedIn() && resource.data.host == request.auth.uid
         && resource.data.started == false
-        && changed().hasOnly(['bots', 'started', 'seats', 'open', 'in', 'names', 'auto']);
+        && changed().hasOnly(['bots', 'started', 'seats', 'open', 'in', 'names', 'auto', 'cur', 'wake']);
       // join, decline or leave: only your own place
       allow update: if signedIn() && resource.data.started == false
         && changed().hasOnly(['open', 'in', 'names']) && onlyMe('open') && onlyMe('in') && onlyMyName();
@@ -64,7 +70,11 @@ service cloud.firestore {
       // every invite answered: anyone who is in can start it
       allow update: if signedIn() && resource.data.started == false && resource.data.get('auto', false) == true
         && request.auth.uid in resource.data.in && resource.data.in.hasAll(resource.data.open)
-        && changed().hasOnly(['started', 'seats']);
+        && changed().hasOnly(['started', 'seats', 'cur', 'wake']);
+      // a player's app reports the turn, never backwards
+      allow update: if signedIn() && resource.data.started == true && request.auth.uid in resource.data.get('in', [])
+        && changed().hasOnly(['cur', 'wake']) && request.resource.data.cur.by == request.auth.uid
+        && request.resource.data.cur.t >= resource.data.get('cur', {'t': 0}).t;
       allow delete: if signedIn() && resource.data.host == request.auth.uid && resource.data.started == false;
 
       match /players/{uid} {
@@ -73,7 +83,7 @@ service cloud.firestore {
           && theMatch(code).started == false && okName(request.resource.data.name)
           && request.resource.data.keys().hasOnly(['name', 'joined', 'sent']);
         allow update: if signedIn() && request.auth.uid == uid
-          && changed().hasOnly(['name', 'sent']) && okName(request.resource.data.name);
+          && changed().hasOnly(['name', 'sent', 'missed']) && okName(request.resource.data.name);
       }
 
       match /turns/{t}/orders/{uid} {
